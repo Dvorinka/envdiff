@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -40,6 +41,30 @@ func flagTakesValue(name string) bool {
 	return false
 }
 
+// hoistFlags moves recognized flags appearing after positional arguments
+// before them so Go's flag package accepts `diff a.json b.json --json`, while
+// preserving everything at and after `--` verbatim.
+func hoistFlags(argv []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			pos = append(pos, argv[i:]...)
+			break
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && i+1 < len(argv) && flagTakesValue(a) {
+				i++
+				flags = append(flags, argv[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
+}
+
 func fail(err error) {
 	fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	os.Exit(5)
@@ -51,11 +76,22 @@ func main() {
 		os.Exit(5)
 	}
 	cmd := os.Args[1]
-	if cmd == "version" || cmd == "--version" || cmd == "-version" {
+	switch cmd {
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+		return
+	case "version", "--version", "-version":
 		fmt.Println("envdiff", version)
 		return
-	}
-	if cmd == "completion" && len(os.Args) >= 3 {
+	case "completion":
+		if len(os.Args) < 3 {
+			fmt.Fprint(os.Stderr, usage)
+			os.Exit(5)
+		}
+		if os.Args[2] == "--help" || os.Args[2] == "-h" {
+			fmt.Print(usage)
+			return
+		}
 		s, err := internal.Completion(os.Args[2])
 		if err != nil {
 			fail(err)
@@ -70,22 +106,10 @@ func main() {
 	root := fs.String("root", ".", "repo root for Tier-2 probes")
 	config := fs.String("config", "", "path to .envdiff.yml")
 	baseline := fs.String("baseline", "", "known-good snapshot to diff the target against (check)")
-	// flags may come after positional args (diff a.json b.json --json)
-	argv := append([]string{}, os.Args[2:]...)
-	var flags, pos []string
-	for i := 0; i < len(argv); i++ {
-		a := argv[i]
-		if strings.HasPrefix(a, "-") {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") && i+1 < len(argv) && flagTakesValue(a) {
-				i++
-				flags = append(flags, argv[i])
-			}
-		} else {
-			pos = append(pos, a)
+	if err := fs.Parse(hoistFlags(os.Args[2:])); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
 		}
-	}
-	if err := fs.Parse(append(flags, pos...)); err != nil {
 		os.Exit(5)
 	}
 	abs, err := filepath.Abs(*root)
@@ -117,7 +141,9 @@ func main() {
 		}
 		res := internal.Diff(a, b)
 		if *jsonOut {
-			internal.WriteJSON(os.Stdout, res)
+			if err := internal.WriteJSON(os.Stdout, res); err != nil {
+				fail(err)
+			}
 		} else {
 			internal.Report(os.Stdout, a.Target, b.Target, res)
 		}
@@ -127,12 +153,11 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		var s internal.Snapshot
-		if *target == "" || *target == "local" {
-			s, err = internal.Scan(abs, "local")
-		} else {
-			s, err = internal.Scan(abs, *target)
+		t := *target
+		if t == "" {
+			t = "local"
 		}
+		s, err := internal.Scan(abs, t)
 		if err != nil {
 			fail(err)
 		}
@@ -145,7 +170,9 @@ func main() {
 			res = internal.MergeBaseline(res, internal.Diff(base, s))
 		}
 		if *jsonOut {
-			internal.WriteJSON(os.Stdout, res)
+			if err := internal.WriteJSON(os.Stdout, res); err != nil {
+				fail(err)
+			}
 		} else {
 			internal.CheckReport(os.Stdout, *target, res)
 		}
@@ -156,9 +183,14 @@ func main() {
 			fail(err)
 		}
 		if *jsonOut {
-			internal.WriteJSON(os.Stdout, p)
+			if err := internal.WriteJSON(os.Stdout, p); err != nil {
+				fail(err)
+			}
 		} else {
-			b, _ := json.MarshalIndent(p.Result, "", "  ")
+			b, err := json.MarshalIndent(p.Result, "", "  ")
+			if err != nil {
+				fail(err)
+			}
 			fmt.Println(string(b))
 		}
 	default:
